@@ -1,0 +1,34 @@
+{
+  "name": "shared-guard",
+  "version": "0.1.0",
+  "description": "Append-only shared ledger with write-time version check, message-id dedup, policy hooks, audit trail and owner whitelist. For multi-agent chat systems.",
+  "type": "module",
+  "license": "MIT",
+  "main": "src/shared-guard.mjs",
+  "exports": {
+    ".": "./src/shared-guard.mjs"
+  },
+  "scripts": {
+    "test": "node test/shared-guard.test.mjs",
+    "demo": "node demo/demo.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "src",
+    "bin",
+    "docs",
+    "demo",
+    "LICENSE",
+    "README.md"
+  ],
+  "keywords": [
+    "multi-agent",
+    "ledger",
+    "append-only",
+    "audit",
+    "policy",
+    "jsonl"
+  ]
+}
