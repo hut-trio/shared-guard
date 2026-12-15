@@ -1,7 +1,7 @@
 {
   "name": "shared-guard",
-  "version": "0.1.0",
-  "description": "Append-only shared ledger with write-time version check, message-id dedup, policy hooks, audit trail and owner whitelist. For multi-agent chat systems.",
+  "version": "0.1.1",
+  "description": "Append-only shared ledger with cross-process lock, write-time version check, message-id dedup, outbound policy hooks, audit trail and owner whitelist. For multi-agent chat systems.",
   "type": "module",
   "license": "MIT",
   "main": "src/shared-guard.mjs",

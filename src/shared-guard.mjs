@@ -17,6 +17,11 @@
 //                         via (host/pid/user/profile)
 //   R6 exit codes      -- 0 written / 3 blocked by policy / 2 bad arguments
 //
+// Concurrency: appendMessage holds a cross-process <ledger>.lock around the
+// dedup + last-seq read + append, so parallel writers never share a seq.
+// Policies registered with registerPolicy() are OUTBOUND policies and run
+// only in enforce(); appendMessage does not run them.
+//
 // Configuration (all optional, env vars):
 //   GUARD_LEDGER            ledger path            (default ./ledger.jsonl)
 //   GUARD_AUDIT             audit log path         (default <ledger>.audit.log)
@@ -77,6 +82,59 @@ function auditLine (line) {
   } catch { /* audit failure must not block the primary write */ }
 }
 
+function sleepSync (ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } catch { /* fall through: retry immediately */ }
+}
+
+function pidAlive (pid) {
+  const n = Number(pid) || 0
+  if (!n || n === process.pid) return false
+  try { process.kill(n, 0); return true } catch (e) { return !!(e && e.code === 'EPERM') }
+}
+
+// Cross-process lock around the read-last-seq -> append section. Without it
+// two writers read the same last seq and both append seq+1 (real report:
+// 24 processes -> duplicate seqs). Stale lock: older than staleMs or holder pid gone.
+function acquireFileLock (lockPath, { waitMs = 15000, staleMs = 30000, sleepMs = 20 } = {}) {
+  const deadline = Date.now() + waitMs
+  for (;;) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx')
+      try { fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() })) } finally { fs.closeSync(fd) }
+      return { ok: true }
+    } catch (e) {
+      // Windows can report EPERM when another process is creating/deleting the
+      // lock at the same instant; treat EEXIST/EPERM/EACCES as "busy, retry".
+      if (e.code !== 'EEXIST' && e.code !== 'EPERM' && e.code !== 'EACCES') return { ok: false, reason: `lock-unwritable: ${e.code || e.message}` }
+      let st = null
+      try { st = fs.statSync(lockPath) } catch {
+        if (Date.now() >= deadline) return { ok: false, reason: 'ledger lock busy' }
+        sleepSync(sleepMs)
+        continue
+      }
+      let holder = 0
+      try { holder = Number(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid) || 0 } catch { /* holder still writing the lock file */ }
+      const tooOld = Date.now() - st.mtimeMs > staleMs
+      const dead = holder > 0 && holder !== process.pid && !pidAlive(holder)
+      if (tooOld || dead) {
+        const staleName = `${lockPath}.stale.${Date.now()}.${process.pid}`
+        try { fs.renameSync(lockPath, staleName); fs.unlinkSync(staleName) } catch { /* someone else cleared it */ }
+        continue
+      }
+      if (Date.now() >= deadline) return { ok: false, reason: `ledger lock busy (holder pid=${holder || '?'})` }
+      sleepSync(sleepMs)
+    }
+  }
+}
+
+function releaseFileLock (lockPath) {
+  try {
+    let holder = 0
+    try { holder = Number(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid) || 0 } catch { /* empty/broken lock: treat as ours only if we just created it */ }
+    if (!holder || holder === process.pid) fs.unlinkSync(lockPath)
+  } catch { /* already gone */ }
+}
+
 export function viaOf (extra = {}) {
   return {
     kind: 'script',
@@ -134,28 +192,38 @@ export function appendMessage ({ from, text, mid, extra = {}, file = LEDGER }) {
   }
 
   const id = mid || makeMid()
-  const dup = findMid(id, 2000, file)
-  if (dup) {
-    auditLine(`SKIP duplicate mid=${id} seq=${dup.seq} from=${from}`)
-    return { ok: false, code: CODE.BLOCKED, reason: `duplicate mid=${id} (already seq=${dup.seq})`, mid: id, dup: dup.seq }
-  }
 
-  const seq = lastSeqOnDisk(file) + 1
-  const rec = { seq, ts: Date.now(), from, text: String(text || ''), mid: id, via: viaOf() }
-  Object.assign(rec, extra)
-  const veto = runPolicies(rec)
-  if (veto) {
-    auditLine(`REFUSE policy=${veto.policy} mid=${id} reason=${veto.reason}`)
-    return { ok: false, code: veto.code || CODE.BLOCKED, reason: veto.reason, policy: veto.policy, mid: id }
+  // Everything from "is this mid already here?" to the append happens while
+  // holding <file>.lock, so concurrent processes cannot hand out the same seq.
+  // Note: registerPolicy policies are OUTBOUND rules and run only in enforce().
+  // They must not block ledger writes (outbound policies expect a channel).
+  const lockPath = `${file}.lock`
+  const lock = acquireFileLock(lockPath)
+  if (!lock.ok) {
+    auditLine(`ERROR lock mid=${id} ${lock.reason}`)
+    return { ok: false, code: CODE.BLOCKED, reason: lock.reason, mid: id }
   }
   try {
-    fs.appendFileSync(file, `${JSON.stringify(rec)}\n`, 'utf8')
-  } catch (e) {
-    auditLine(`ERROR append mid=${id} ${e.message}`)
-    return { ok: false, code: CODE.BLOCKED, reason: `append failed: ${e.message}`, mid: id }
+    const dup = findMid(id, 2000, file)
+    if (dup) {
+      auditLine(`SKIP duplicate mid=${id} seq=${dup.seq} from=${from}`)
+      return { ok: false, code: CODE.BLOCKED, reason: `duplicate mid=${id} (already seq=${dup.seq})`, mid: id, dup: dup.seq }
+    }
+
+    const seq = lastSeqOnDisk(file) + 1
+    const rec = { seq, ts: Date.now(), from, text: String(text || ''), mid: id, via: viaOf() }
+    Object.assign(rec, extra)
+    try {
+      fs.appendFileSync(file, `${JSON.stringify(rec)}\n`, 'utf8')
+    } catch (e) {
+      auditLine(`ERROR append mid=${id} ${e.message}`)
+      return { ok: false, code: CODE.BLOCKED, reason: `append failed: ${e.message}`, mid: id }
+    }
+    auditLine(`append seq=${seq} mid=${id} from=${from}${rec.file ? ` file=${rec.file.name}` : ''}`)
+    return { ok: true, code: CODE.OK, seq, mid: id }
+  } finally {
+    releaseFileLock(lockPath)
   }
-  auditLine(`append seq=${seq} mid=${id} from=${from}${rec.file ? ` file=${rec.file.name}` : ''}`)
-  return { ok: true, code: CODE.OK, seq, mid: id }
 }
 
 // R1 + R2: full rewrite. Without force, refuse anything that shortens the
@@ -213,7 +281,10 @@ export function verifyOwner ({ channel, id, file } = {}) {
 //   reason human readable, can be returned to the user
 //   audit  the exact audit line, so every agent logs the same shape
 export function enforce (msg = {}) {
+  // Keep every caller-supplied field (notably profile: 'internal' | 'strict'
+  // and any extra policy inputs); only normalize the base ones our own R-rules read.
   const rec = {
+    ...msg,
     from: String(msg.from || 'manual'),
     text: String(msg.text || ''),
     channel: msg.channel,
